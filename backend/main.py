@@ -412,7 +412,11 @@ try:
     app.include_router(email_change_router)
 except Exception as _email_router_err:
     print(f"[WARNING] Could not register email_change router: {_email_router_err}")
-
+try:
+    from backend.routers.audit_ledger import router as audit_ledger_router
+    app.include_router(audit_ledger_router)
+except Exception as _audit_ledger_err:
+    print(f"[WARNING] Could not register audit_ledger router: {_audit_ledger_err}")
 
 # ---------------------------------------------------------------------------
 # Root & Health check

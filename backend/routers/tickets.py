@@ -1,4 +1,3 @@
-
 import logging
 import hashlib
 import traceback
@@ -8,6 +7,12 @@ from backend.auth_cookie import get_current_user
 from backend.dependencies import supabase, duplicate_service
 from backend.schemas import TicketSaveRequest
 from backend.sanitization import sanitize_ticket_data
+from backend.services.audit_chain_service import audit_chain_service
+from backend.services.supabase_utils import (
+    create_ticket as _supabase_create_ticket,
+    get_ticket as _supabase_get_ticket,
+    update_ticket as _supabase_update_ticket,
+)
 
 # NOTE (Issue #3212 -> #3380): `TicketRecord` / `TICKETS_DB` previously
 # imported from `backend.models` did not exist anywhere in this codebase.
@@ -16,10 +21,7 @@ from backend.sanitization import sanitize_ticket_data
 # below (POST /tickets, PATCH /tickets/{id}) now persist to Supabase via the
 # same tested helpers used elsewhere in the app, instead of mutating a
 # process-local list that is not thread-safe and is wiped on every restart.
-from backend.services.supabase_utils import (
-    create_ticket as _supabase_create_ticket,
-    update_ticket as _supabase_update_ticket,
-)
+
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +43,16 @@ def _rollback_ticket_insert(ticket_id, log) -> bool:
     except Exception as rollback_error:
         log.error(f"CRITICAL: Failed to roll back orphaned ticket_id={ticket_id}: {rollback_error}")
         return False
+
+
 @router.get("")
 async def get_tickets(company_id: str | None = None, user: dict = Depends(get_current_user)):
     """Fetch persistent tickets from Supabase."""
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
-    
+
     from backend.services.redis_cache import redis_cache
-    
+
     cache_key = f"helpdesk:tickets:list:{company_id or 'all'}"
     if redis_cache.available:
         cached_data = redis_cache.get_json(cache_key)
@@ -58,14 +62,15 @@ async def get_tickets(company_id: str | None = None, user: dict = Depends(get_cu
     query = supabase.table("tickets").select("*").order("created_at", desc=True)
     if company_id:
         query = query.eq("company_id", company_id)
-        
+
     res = query.execute()
     data = res.data
-    
+
     if redis_cache.available:
         redis_cache.set_json(cache_key, data, ttl=300)
-        
+
     return data
+
 
 @router.post("/save")
 async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_current_user)):
@@ -123,7 +128,6 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
         user_hash = hashlib.sha256(str(request_body.user_id).encode()).hexdigest()[:8]
         logger.info(f"Tenant linkage: user_hash={user_hash}, company_id={final_data.get('company_id')}")
 
-
         # ── Jaccard keyword duplicate gate (Issue #3228) ────────────────
         # Fast pre-filter: check for near-duplicate submissions using
         # keyword-based Jaccard similarity within a 24-hour window.
@@ -152,10 +156,10 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
         # ── End Jaccard gate ──────────────────────────────────────────
 
         res = supabase.table("tickets").insert(final_data).execute()
-        
+
         if not res.data:
             raise Exception("Failed to insert ticket into database.")
-            
+
         ticket_id = res.data[0]["id"]
 
         # Everything below this point has already written the `tickets` row.
@@ -189,7 +193,7 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
 
             supabase.table("ticket_messages").insert({
                 "ticket_id": ticket_id,
-                "sender_id": "00000000-0000-0000-0000-000000000000", # System ID
+                "sender_id": "00000000-0000-0000-0000-000000000000",  # System ID
                 "sender_name": "AI Assistant",
                 "sender_role": "admin",
                 "message": msg
@@ -203,6 +207,16 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
                 detail="Failed to fully create ticket; the operation was rolled back. Please try again."
             ) from post_insert_error
 
+        actor_id = request_body.user_id or (user.get("id") if isinstance(user, dict) else None)
+        audit_chain_service.record_ticket_mutation(
+            ticket_id=str(ticket_id),
+            action="ticket.created",
+            old_value=None,
+            new_value=final_data,
+            actor_id=str(actor_id) if actor_id else None,
+            company_id=final_data.get("company_id"),
+        )
+
         response = {"status": "success", "ticket_id": ticket_id, "duplicate_indexed": duplicate_indexed}
         if duplicate_index_warning:
             response["duplicate_index_warning"] = duplicate_index_warning
@@ -215,12 +229,13 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
         logger.error("Failed to create ticket", exc_info=e)
         raise HTTPException(status_code=500, detail="Failed to create ticket. Please try again later.")
 
+
 @router.get("/{ticket_id}")
 async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user)):
     """Fetch single persistent ticket."""
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
-    
+
     res = supabase.table("tickets").select("*").eq("id", ticket_id).single().execute()
     if not res.data:
         raise HTTPException(status_code=404, detail="Ticket not found")
@@ -250,6 +265,19 @@ async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
     created = _supabase_create_ticket(supabase, sanitized)
     if not created:
         raise HTTPException(status_code=500, detail="Failed to create ticket.")
+
+    created_id = str(created.get("id") or sanitized.get("id") or "")
+    if created_id:
+        actor_id = user.get("id") if isinstance(user, dict) else None
+        audit_chain_service.record_ticket_mutation(
+            ticket_id=created_id,
+            action="ticket.created",
+            old_value=None,
+            new_value=created,
+            actor_id=str(actor_id) if actor_id else None,
+            company_id=created.get("company_id") or sanitized.get("company_id"),
+        )
+
     return created
 
 
@@ -265,9 +293,20 @@ async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
+    existing_ticket = _supabase_get_ticket(supabase, ticket_id)
     sanitized_updates = sanitize_ticket_data(updates)
     updated = _supabase_update_ticket(supabase, ticket_id, sanitized_updates)
     if not updated:
         raise HTTPException(status_code=404, detail="Ticket not found")
-    return updated
 
+    actor_id = user.get("id") if isinstance(user, dict) else None
+    audit_chain_service.record_ticket_mutation(
+        ticket_id=str(ticket_id),
+        action="ticket.updated",
+        old_value=existing_ticket,
+        new_value=updated,
+        actor_id=str(actor_id) if actor_id else None,
+        company_id=updated.get("company_id") or (existing_ticket or {}).get("company_id"),
+    )
+
+    return updated
