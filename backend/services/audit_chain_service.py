@@ -1,15 +1,25 @@
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import threading
 from typing import Any, Optional
 import uuid
 
 logger = logging.getLogger(__name__)
 
 GENESIS_HASH = "0" * 64
+
+
+class AuditLedgerUnavailableError(RuntimeError):
+    """Raised when persistent audit ledger storage cannot be read or written."""
+
+
+class AuditChainConflictError(RuntimeError):
+    """Raised when a concurrent append collides on previous_hash."""
 
 
 def _canonical_json(data: Any) -> str:
@@ -48,48 +58,145 @@ def compute_entry_hash(
     return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
 
 
+def _order_chain_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Reconstruct deterministic append order using hash-link topology
+    (GENESIS_HASH -> entry_hash -> next.previous_hash) with sequence fallback.
+    """
+    if len(entries) <= 1:
+        return [copy.deepcopy(e) for e in entries]
+
+    by_prev: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        prev = str(entry.get("previous_hash") or "")
+        by_prev.setdefault(prev, []).append(entry)
+
+    ordered: list[dict[str, Any]] = []
+    visited_ids: set[str] = set()
+    current_prev = GENESIS_HASH
+
+    while current_prev in by_prev:
+        candidates = sorted(
+            by_prev[current_prev],
+            key=lambda item: (
+                item.get("chain_index") if item.get("chain_index") is not None else float("inf"),
+                str(item.get("timestamp") or item.get("created_at") or ""),
+                str(item.get("entry_id") or item.get("id") or ""),
+            ),
+        )
+        next_entry = None
+        for candidate in candidates:
+            cid = str(candidate.get("entry_id") or candidate.get("id") or id(candidate))
+            if cid not in visited_ids:
+                next_entry = candidate
+                visited_ids.add(cid)
+                break
+        if next_entry is None:
+            break
+        ordered.append(copy.deepcopy(next_entry))
+        current_prev = str(next_entry.get("entry_hash") or next_entry.get("hash") or "")
+
+    remaining = [
+        copy.deepcopy(e)
+        for e in entries
+        if str(e.get("entry_id") or e.get("id") or id(e)) not in visited_ids
+    ]
+    remaining.sort(
+        key=lambda item: (
+            item.get("chain_index") if item.get("chain_index") is not None else float("inf"),
+            str(item.get("timestamp") or item.get("created_at") or ""),
+            str(item.get("entry_id") or item.get("id") or ""),
+        )
+    )
+    ordered.extend(remaining)
+    return ordered
+
+
 class TicketAuditChainService:
     """Append-only SHA-256 hash-chained audit ledger for ticket mutations."""
 
-    def __init__(self, supabase_client: Any = None, entries: Optional[list[dict[str, Any]]] = None):
+    def __init__(
+        self,
+        supabase_client: Any = None,
+        entries: Optional[list[dict[str, Any]]] = None,
+        max_retries: int = 3,
+    ):
         self.supabase = supabase_client
-        self._entries: list[dict[str, Any]] = list(entries) if entries is not None else []
+        self._entries: list[dict[str, Any]] = copy.deepcopy(entries) if entries is not None else []
+        self._lock = threading.RLock()
+        self._max_retries = max(1, max_retries)
 
-    def _get_existing_entries(self, ticket_id: Optional[str] = None, company_id: Optional[str] = None) -> list[dict[str, Any]]:
-        """Fetch existing entries from Supabase (if available) merged/tracked with local chain."""
-        if self._entries:
-            filtered = [
-                e for e in self._entries
-                if (ticket_id is None or str(e.get("resource_id")) == str(ticket_id))
-                and (company_id is None or str(e.get("company_id") or "") == str(company_id))
-            ]
-            if filtered:
-                return filtered
-
+    def _read_authoritative_entries(self, ticket_id: str) -> list[dict[str, Any]]:
+        """
+        Read all entries for a single per-ticket ledger from authoritative storage.
+        Raises AuditLedgerUnavailableError if Supabase is configured and the read fails.
+        """
+        clean_ticket_id = str(ticket_id).strip()
         if self.supabase is not None:
             try:
-                query = self.supabase.table("audit_logs").select("*")
-                if ticket_id is not None:
-                    query = query.eq("resource_id", str(ticket_id))
-                if company_id is not None:
-                    query = query.eq("company_id", str(company_id))
-                res = query.execute()
-                rows = list(res.data or [])
-                if rows:
-                    self._entries.extend(rows)
-                    return [
-                        e for e in self._entries
-                        if (ticket_id is None or str(e.get("resource_id")) == str(ticket_id))
-                        and (company_id is None or str(e.get("company_id") or "") == str(company_id))
-                    ]
+                res = (
+                    self.supabase.table("audit_logs")
+                    .select("*")
+                    .eq("resource_id", clean_ticket_id)
+                    .execute()
+                )
             except Exception as exc:
-                logger.debug(f"[audit_chain] Could not read existing audit_logs from Supabase: {exc}")
+                logger.error(f"[audit_chain] Failed to read audit_logs for ticket {clean_ticket_id}: {exc}")
+                raise AuditLedgerUnavailableError(
+                    f"Unable to read persisted audit ledger for ticket {clean_ticket_id}"
+                ) from exc
 
-        return [
-            e for e in self._entries
-            if (ticket_id is None or str(e.get("resource_id")) == str(ticket_id))
-            and (company_id is None or str(e.get("company_id") or "") == str(company_id))
+            rows = [
+                copy.deepcopy(r)
+                for r in (res.data or [])
+                if str(r.get("resource_id") or r.get("ticket_id") or "") == clean_ticket_id
+            ]
+            return _order_chain_entries(rows)
+
+        local_rows = [
+            copy.deepcopy(e)
+            for e in self._entries
+            if str(e.get("resource_id") or e.get("ticket_id") or "") == clean_ticket_id
         ]
+        return _order_chain_entries(local_rows)
+
+    def _persist_entry(self, record: dict[str, Any], expected_chain_index: int) -> None:
+        """Persist a new audit entry and detect predecessor/sequence forks."""
+        if self.supabase is None:
+            with self._lock:
+                existing = self._read_authoritative_entries(record["resource_id"])
+                expected_prev = existing[-1]["entry_hash"] if existing else GENESIS_HASH
+                if record["previous_hash"] != expected_prev or len(existing) != expected_chain_index:
+                    raise AuditChainConflictError("Concurrent append detected on in-memory ledger")
+                self._entries.append(copy.deepcopy(record))
+            return
+
+        # Re-check authoritative head immediately before insert to catch concurrent writers
+        current = self._read_authoritative_entries(record["resource_id"])
+        expected_prev = (
+            str(current[-1].get("entry_hash") or current[-1].get("hash") or "")
+            if current
+            else GENESIS_HASH
+        )
+        if record["previous_hash"] != expected_prev or len(current) != expected_chain_index:
+            raise AuditChainConflictError("Concurrent append detected before persistent insert")
+
+        try:
+            self.supabase.table("audit_logs").insert(copy.deepcopy(record)).execute()
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "duplicate" in err_msg or "unique" in err_msg or "conflict" in err_msg:
+                raise AuditChainConflictError(f"Unique chain constraint conflict: {exc}") from exc
+            logger.error(f"[audit_chain] Persistent insert failed for ticket {record['resource_id']}: {exc}")
+            raise AuditLedgerUnavailableError(
+                f"Failed to persist audit entry for ticket {record['resource_id']}"
+            ) from exc
+
+        # Post-insert verification against sibling fork on same previous_hash
+        after = self._read_authoritative_entries(record["resource_id"])
+        same_prev = [e for e in after if e.get("previous_hash") == record["previous_hash"]]
+        if len(same_prev) > 1:
+            raise AuditChainConflictError("Concurrent append produced sibling entries on same previous_hash")
 
     def record_ticket_mutation(
         self,
@@ -110,63 +217,76 @@ class TicketAuditChainService:
 
         clean_ticket_id = str(ticket_id).strip()
         clean_action = str(action).strip()
-        chain_entries = self._get_existing_entries(ticket_id=clean_ticket_id, company_id=company_id)
-        previous_hash = chain_entries[-1]["entry_hash"] if chain_entries else GENESIS_HASH
+        old_snap = copy.deepcopy(old_value) if isinstance(old_value, dict) else None
+        new_snap = copy.deepcopy(new_value) if isinstance(new_value, dict) else None
 
-        entry_id = str(uuid.uuid4())
-        ts = timestamp or datetime.now(timezone.utc).isoformat()
-        old_snap = dict(old_value) if isinstance(old_value, dict) else None
-        new_snap = dict(new_value) if isinstance(new_value, dict) else None
+        last_conflict: Optional[Exception] = None
+        for _attempt in range(self._max_retries):
+            with self._lock:
+                # Per-ticket ledger lookup is independent of company_id so company changes preserve chain continuity
+                chain_entries = self._read_authoritative_entries(clean_ticket_id)
+                chain_index = len(chain_entries)
+                previous_hash = (
+                    str(chain_entries[-1].get("entry_hash") or chain_entries[-1].get("hash") or "")
+                    if chain_entries
+                    else GENESIS_HASH
+                )
 
-        entry_hash = compute_entry_hash(
-            entry_id=entry_id,
-            timestamp=ts,
-            action=clean_action,
-            resource_type="ticket",
-            resource_id=clean_ticket_id,
-            actor_id=actor_id,
-            company_id=company_id,
-            old_value=old_snap,
-            new_value=new_snap,
-            previous_hash=previous_hash,
-        )
+                entry_id = str(uuid.uuid4())
+                ts = timestamp or datetime.now(timezone.utc).isoformat()
 
-        record: dict[str, Any] = {
-            "id": entry_id,
-            "entry_id": entry_id,
-            "timestamp": ts,
-            "created_at": ts,
-            "action": clean_action,
-            "resource_type": "ticket",
-            "resource_id": clean_ticket_id,
-            "ticket_id": clean_ticket_id,
-            "user_id": actor_id,
-            "performed_by": actor_id,
-            "company_id": company_id,
-            "old_value": old_snap,
-            "new_value": new_snap,
-            "previous_hash": previous_hash,
-            "entry_hash": entry_hash,
-            "hash": entry_hash,
-        }
+                entry_hash = compute_entry_hash(
+                    entry_id=entry_id,
+                    timestamp=ts,
+                    action=clean_action,
+                    resource_type="ticket",
+                    resource_id=clean_ticket_id,
+                    actor_id=actor_id,
+                    company_id=company_id,
+                    old_value=old_snap,
+                    new_value=new_snap,
+                    previous_hash=previous_hash,
+                )
 
-        self._entries.append(record)
+                record: dict[str, Any] = {
+                    "id": entry_id,
+                    "entry_id": entry_id,
+                    "chain_index": chain_index,
+                    "timestamp": ts,
+                    "created_at": ts,
+                    "action": clean_action,
+                    "event_type": clean_action,
+                    "resource_type": "ticket",
+                    "resource_id": clean_ticket_id,
+                    "ticket_id": clean_ticket_id,
+                    "user_id": actor_id,
+                    "performed_by": actor_id,
+                    "company_id": company_id,
+                    "old_value": copy.deepcopy(old_snap),
+                    "new_value": copy.deepcopy(new_snap),
+                    "previous_hash": previous_hash,
+                    "entry_hash": entry_hash,
+                    "hash": entry_hash,
+                }
 
-        if self.supabase is not None:
-            try:
-                self.supabase.table("audit_logs").insert(record).execute()
-            except Exception as exc:
-                logger.warning(f"[audit_chain] Supabase insert skipped/failed for ticket {clean_ticket_id}: {exc}")
+                try:
+                    self._persist_entry(record, expected_chain_index=chain_index)
+                    return copy.deepcopy(record)
+                except AuditChainConflictError as conflict_err:
+                    last_conflict = conflict_err
+                    continue
 
-        return dict(record)
+        raise AuditChainConflictError(
+            f"Could not append audit entry for ticket {clean_ticket_id} after {self._max_retries} retries"
+        ) from last_conflict
 
-    def get_chain(self, ticket_id: str, company_id: Optional[str] = None) -> list[dict[str, Any]]:
-        """Return all audit entries for a ticket in append order."""
-        return [dict(e) for e in self._get_existing_entries(ticket_id=ticket_id, company_id=company_id)]
+    def get_chain(self, ticket_id: str) -> list[dict[str, Any]]:
+        """Return detached copies of all audit entries for a ticket in deterministic append order."""
+        return [copy.deepcopy(e) for e in self._read_authoritative_entries(ticket_id)]
 
-    def verify_chain(self, ticket_id: str, company_id: Optional[str] = None) -> dict[str, Any]:
-        """Verify SHA-256 hash continuity and payload integrity across all entries for a ticket."""
-        entries = self._get_existing_entries(ticket_id=ticket_id, company_id=company_id)
+    def verify_chain(self, ticket_id: str) -> dict[str, Any]:
+        """Verify SHA-256 hash continuity and payload integrity across authoritative entries for a ticket."""
+        entries = self._read_authoritative_entries(ticket_id)
         expected_prev = GENESIS_HASH
 
         for index, entry in enumerate(entries):
@@ -206,7 +326,7 @@ class TicketAuditChainService:
                     "reason": "entry hash payload mismatch",
                 }
 
-            expected_prev = actual_hash
+            expected_prev = str(actual_hash)
 
         return {
             "valid": True,

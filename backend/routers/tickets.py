@@ -7,10 +7,9 @@ from backend.auth_cookie import get_current_user
 from backend.dependencies import supabase, duplicate_service
 from backend.schemas import TicketSaveRequest
 from backend.sanitization import sanitize_ticket_data
-from backend.services.audit_chain_service import audit_chain_service
+from backend.services.audit_chain_service import AuditLedgerUnavailableError, audit_chain_service
 from backend.services.supabase_utils import (
     create_ticket as _supabase_create_ticket,
-    get_ticket as _supabase_get_ticket,
     update_ticket as _supabase_update_ticket,
 )
 
@@ -43,6 +42,14 @@ def _rollback_ticket_insert(ticket_id, log) -> bool:
     except Exception as rollback_error:
         log.error(f"CRITICAL: Failed to roll back orphaned ticket_id={ticket_id}: {rollback_error}")
         return False
+
+
+def _extract_authenticated_actor_id(user: Any) -> str | None:
+    """Always derive mutation actor_id from authenticated session context, never request payload."""
+    if isinstance(user, dict):
+        actor = user.get("id") or user.get("user_id") or user.get("sub")
+        return str(actor) if actor else None
+    return None
 
 
 @router.get("")
@@ -199,6 +206,16 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
                 "message": msg
             }).execute()
 
+            actor_id = _extract_authenticated_actor_id(user)
+            audit_chain_service.record_ticket_mutation(
+                ticket_id=str(ticket_id),
+                action="ticket.created",
+                old_value=None,
+                new_value=final_data,
+                actor_id=actor_id,
+                company_id=final_data.get("company_id"),
+            )
+
         except Exception as post_insert_error:
             logger.error(f"Post-insert step failed for ticket_id={ticket_id}: {post_insert_error}")
             _rollback_ticket_insert(ticket_id, logger)
@@ -206,16 +223,6 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
                 status_code=500,
                 detail="Failed to fully create ticket; the operation was rolled back. Please try again."
             ) from post_insert_error
-
-        actor_id = request_body.user_id or (user.get("id") if isinstance(user, dict) else None)
-        audit_chain_service.record_ticket_mutation(
-            ticket_id=str(ticket_id),
-            action="ticket.created",
-            old_value=None,
-            new_value=final_data,
-            actor_id=str(actor_id) if actor_id else None,
-            company_id=final_data.get("company_id"),
-        )
 
         response = {"status": "success", "ticket_id": ticket_id, "duplicate_indexed": duplicate_indexed}
         if duplicate_index_warning:
@@ -246,17 +253,6 @@ async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user
 async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
     """
     Persist a new ticket (Issue #3380).
-
-    Previously appended to an in-memory `TICKETS_DB` list - not thread-safe,
-    and every ticket created through this endpoint was silently lost on the
-    next restart/redeploy. Now delegates to the same tested Supabase
-    persistence layer (backend.services.supabase_utils) used elsewhere.
-
-    Accepts a generic dict body rather than the old rigid TicketRecord
-    schema (summary/owner_id/timeline/...) - no real caller of this endpoint
-    was found using that schema; field names should match the actual
-    `tickets` table columns (see POST /tickets/save for the canonical shape
-    used by the rest of the app).
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
@@ -268,15 +264,22 @@ async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
 
     created_id = str(created.get("id") or sanitized.get("id") or "")
     if created_id:
-        actor_id = user.get("id") if isinstance(user, dict) else None
-        audit_chain_service.record_ticket_mutation(
-            ticket_id=created_id,
-            action="ticket.created",
-            old_value=None,
-            new_value=created,
-            actor_id=str(actor_id) if actor_id else None,
-            company_id=created.get("company_id") or sanitized.get("company_id"),
-        )
+        actor_id = _extract_authenticated_actor_id(user)
+        try:
+            audit_chain_service.record_ticket_mutation(
+                ticket_id=created_id,
+                action="ticket.created",
+                old_value=None,
+                new_value=created,
+                actor_id=actor_id,
+                company_id=created.get("company_id") or sanitized.get("company_id"),
+            )
+        except AuditLedgerUnavailableError as audit_err:
+            _rollback_ticket_insert(created_id, logger)
+            raise HTTPException(
+                status_code=503,
+                detail="Failed to persist audit record; ticket creation rolled back.",
+            ) from audit_err
 
     return created
 
@@ -285,28 +288,74 @@ async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
 async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_current_user)):
     """
     Partially update a ticket's fields (Issue #3380).
-
-    Previously mutated an in-memory `TICKETS_DB` list - now persists via
-    Supabase directly, matching the real `tickets` table used everywhere
-    else in the app.
+    Captures the verified prior ticket state before writing so the audit snapshot
+    accurately records the exact state replaced.
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
-    existing_ticket = _supabase_get_ticket(supabase, ticket_id)
-    sanitized_updates = sanitize_ticket_data(updates)
-    updated = _supabase_update_ticket(supabase, ticket_id, sanitized_updates)
-    if not updated:
+    try:
+        existing_res = (
+            supabase.table("tickets")
+            .select("*")
+            .eq("id", ticket_id)
+            .single()
+            .execute()
+        )
+    except Exception as read_err:
+        err_text = str(read_err).lower()
+        if "0 rows" in err_text or "pgrst116" in err_text or "not found" in err_text:
+            raise HTTPException(status_code=404, detail="Ticket not found") from read_err
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to load current ticket snapshot before update.",
+        ) from read_err
+
+    existing_ticket = existing_res.data if existing_res else None
+    if not existing_ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
 
-    actor_id = user.get("id") if isinstance(user, dict) else None
-    audit_chain_service.record_ticket_mutation(
-        ticket_id=str(ticket_id),
-        action="ticket.updated",
-        old_value=existing_ticket,
-        new_value=updated,
-        actor_id=str(actor_id) if actor_id else None,
-        company_id=updated.get("company_id") or (existing_ticket or {}).get("company_id"),
-    )
+    sanitized_updates = sanitize_ticket_data(updates)
+
+    # Conditional optimistic-concurrency check when updated_at is present on the prior row
+    update_query = supabase.table("tickets").update(sanitized_updates).eq("id", ticket_id)
+    if existing_ticket.get("updated_at") is not None:
+        update_query = update_query.eq("updated_at", existing_ticket["updated_at"])
+
+    try:
+        update_res = update_query.execute()
+    except Exception as write_err:
+        raise HTTPException(status_code=500, detail="Failed to update ticket.") from write_err
+
+    if not update_res or not update_res.data:
+        if existing_ticket.get("updated_at") is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Ticket was modified concurrently; please retry update.",
+            )
+        raise HTTPException(status_code=404, detail="Ticket not found")
+
+    updated = update_res.data[0]
+    actor_id = _extract_authenticated_actor_id(user)
+    try:
+        audit_chain_service.record_ticket_mutation(
+            ticket_id=str(ticket_id),
+            action="ticket.updated",
+            old_value=existing_ticket,
+            new_value=updated,
+            actor_id=actor_id,
+            company_id=updated.get("company_id") or existing_ticket.get("company_id"),
+        )
+    except AuditLedgerUnavailableError as audit_err:
+        # Compensate ticket row back to verified prior state so ticket and ledger stay consistent
+        try:
+            restore_payload = {k: v for k, v in existing_ticket.items() if k != "id"}
+            supabase.table("tickets").update(restore_payload).eq("id", ticket_id).execute()
+        except Exception as restore_err:
+            logger.error(f"CRITICAL: Failed to restore ticket {ticket_id} after audit failure: {restore_err}")
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to persist audit record; ticket update reverted.",
+        ) from audit_err
 
     return updated
