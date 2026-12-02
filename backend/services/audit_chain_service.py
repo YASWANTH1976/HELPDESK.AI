@@ -22,6 +22,14 @@ class AuditChainConflictError(RuntimeError):
     """Raised when a concurrent append collides on previous_hash."""
 
 
+def _get_entry_digest(entry: dict[str, Any]) -> str:
+    """Return the recorded digest from `entry_hash` or `hash` consistently."""
+    val = entry.get("entry_hash")
+    if val is None or str(val).strip() == "":
+        val = entry.get("hash")
+    return str(val or "").strip()
+
+
 def _canonical_json(data: Any) -> str:
     """Serialize data deterministically so key order never alters the hash."""
     return json.dumps(data if data is not None else {}, sort_keys=True, separators=(",", ":"), default=str)
@@ -62,6 +70,7 @@ def _order_chain_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     Reconstruct deterministic append order using hash-link topology
     (GENESIS_HASH -> entry_hash -> next.previous_hash) with sequence fallback.
+    Keeps duplicate rows visible so verification flags repeated logical entry IDs.
     """
     if len(entries) <= 1:
         return [copy.deepcopy(e) for e in entries]
@@ -72,7 +81,7 @@ def _order_chain_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         by_prev.setdefault(prev, []).append(entry)
 
     ordered: list[dict[str, Any]] = []
-    visited_ids: set[str] = set()
+    visited_row_keys: set[int] = set()
     current_prev = GENESIS_HASH
 
     while current_prev in by_prev:
@@ -86,20 +95,20 @@ def _order_chain_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         )
         next_entry = None
         for candidate in candidates:
-            cid = str(candidate.get("entry_id") or candidate.get("id") or id(candidate))
-            if cid not in visited_ids:
+            row_key = id(candidate)
+            if row_key not in visited_row_keys:
                 next_entry = candidate
-                visited_ids.add(cid)
+                visited_row_keys.add(row_key)
                 break
         if next_entry is None:
             break
         ordered.append(copy.deepcopy(next_entry))
-        current_prev = str(next_entry.get("entry_hash") or next_entry.get("hash") or "")
+        current_prev = _get_entry_digest(next_entry)
 
     remaining = [
         copy.deepcopy(e)
         for e in entries
-        if str(e.get("entry_id") or e.get("id") or id(e)) not in visited_ids
+        if id(e) not in visited_row_keys
     ]
     remaining.sort(
         key=lambda item: (
@@ -165,19 +174,14 @@ class TicketAuditChainService:
         if self.supabase is None:
             with self._lock:
                 existing = self._read_authoritative_entries(record["resource_id"])
-                expected_prev = existing[-1]["entry_hash"] if existing else GENESIS_HASH
+                expected_prev = _get_entry_digest(existing[-1]) if existing else GENESIS_HASH
                 if record["previous_hash"] != expected_prev or len(existing) != expected_chain_index:
                     raise AuditChainConflictError("Concurrent append detected on in-memory ledger")
                 self._entries.append(copy.deepcopy(record))
             return
 
-        # Re-check authoritative head immediately before insert to catch concurrent writers
         current = self._read_authoritative_entries(record["resource_id"])
-        expected_prev = (
-            str(current[-1].get("entry_hash") or current[-1].get("hash") or "")
-            if current
-            else GENESIS_HASH
-        )
+        expected_prev = _get_entry_digest(current[-1]) if current else GENESIS_HASH
         if record["previous_hash"] != expected_prev or len(current) != expected_chain_index:
             raise AuditChainConflictError("Concurrent append detected before persistent insert")
 
@@ -192,11 +196,18 @@ class TicketAuditChainService:
                 f"Failed to persist audit entry for ticket {record['resource_id']}"
             ) from exc
 
-        # Post-insert verification against sibling fork on same previous_hash
-        after = self._read_authoritative_entries(record["resource_id"])
-        same_prev = [e for e in after if e.get("previous_hash") == record["previous_hash"]]
-        if len(same_prev) > 1:
-            raise AuditChainConflictError("Concurrent append produced sibling entries on same previous_hash")
+        try:
+            after = self._read_authoritative_entries(record["resource_id"])
+            same_prev = [e for e in after if e.get("previous_hash") == record["previous_hash"]]
+            if len(same_prev) > 1:
+                raise AuditChainConflictError("Concurrent append produced sibling entries on same previous_hash")
+        except AuditChainConflictError:
+            raise
+        except AuditLedgerUnavailableError:
+            logger.warning(
+                f"[audit_chain] Audit insert committed for ticket {record['resource_id']} "
+                f"(entry {record['entry_id']}), but post-insert read confirmation failed."
+            )
 
     def record_ticket_mutation(
         self,
@@ -223,14 +234,9 @@ class TicketAuditChainService:
         last_conflict: Optional[Exception] = None
         for _attempt in range(self._max_retries):
             with self._lock:
-                # Per-ticket ledger lookup is independent of company_id so company changes preserve chain continuity
                 chain_entries = self._read_authoritative_entries(clean_ticket_id)
                 chain_index = len(chain_entries)
-                previous_hash = (
-                    str(chain_entries[-1].get("entry_hash") or chain_entries[-1].get("hash") or "")
-                    if chain_entries
-                    else GENESIS_HASH
-                )
+                previous_hash = _get_entry_digest(chain_entries[-1]) if chain_entries else GENESIS_HASH
 
                 entry_id = str(uuid.uuid4())
                 ts = timestamp or datetime.now(timezone.utc).isoformat()
@@ -288,10 +294,36 @@ class TicketAuditChainService:
         """Verify SHA-256 hash continuity and payload integrity across authoritative entries for a ticket."""
         entries = self._read_authoritative_entries(ticket_id)
         expected_prev = GENESIS_HASH
+        seen_logical_ids: set[str] = set()
 
         for index, entry in enumerate(entries):
+            logical_id = str(entry.get("entry_id") or entry.get("id") or "").strip()
+            if logical_id:
+                if logical_id in seen_logical_ids:
+                    return {
+                        "valid": False,
+                        "ticket_id": str(ticket_id),
+                        "total_entries": len(entries),
+                        "broken_index": index,
+                        "entry_id": logical_id,
+                        "reason": "duplicate logical entry_id",
+                    }
+                seen_logical_ids.add(logical_id)
+
+            user_alias = entry.get("user_id")
+            perf_alias = entry.get("performed_by")
+            if user_alias is not None and perf_alias is not None and str(user_alias) != str(perf_alias):
+                return {
+                    "valid": False,
+                    "ticket_id": str(ticket_id),
+                    "total_entries": len(entries),
+                    "broken_index": index,
+                    "entry_id": logical_id or None,
+                    "reason": "conflicting actor aliases (user_id vs performed_by)",
+                }
+
             actual_prev = entry.get("previous_hash")
-            actual_hash = entry.get("entry_hash") or entry.get("hash")
+            actual_hash = _get_entry_digest(entry)
 
             if actual_prev != expected_prev:
                 return {
@@ -299,17 +331,18 @@ class TicketAuditChainService:
                     "ticket_id": str(ticket_id),
                     "total_entries": len(entries),
                     "broken_index": index,
-                    "entry_id": entry.get("entry_id") or entry.get("id"),
+                    "entry_id": logical_id or None,
                     "reason": "previous_hash mismatch",
                 }
 
+            actor_val = user_alias if user_alias is not None else perf_alias
             recomputed = compute_entry_hash(
-                entry_id=str(entry.get("entry_id") or entry.get("id") or ""),
+                entry_id=logical_id,
                 timestamp=str(entry.get("timestamp") or entry.get("created_at") or ""),
                 action=str(entry.get("action") or ""),
                 resource_type=str(entry.get("resource_type") or "ticket"),
                 resource_id=str(entry.get("resource_id") or entry.get("ticket_id") or ""),
-                actor_id=entry.get("user_id") or entry.get("performed_by"),
+                actor_id=actor_val,
                 company_id=entry.get("company_id"),
                 old_value=entry.get("old_value"),
                 new_value=entry.get("new_value"),
@@ -322,11 +355,11 @@ class TicketAuditChainService:
                     "ticket_id": str(ticket_id),
                     "total_entries": len(entries),
                     "broken_index": index,
-                    "entry_id": entry.get("entry_id") or entry.get("id"),
+                    "entry_id": logical_id or None,
                     "reason": "entry hash payload mismatch",
                 }
 
-            expected_prev = str(actual_hash)
+            expected_prev = actual_hash
 
         return {
             "valid": True,

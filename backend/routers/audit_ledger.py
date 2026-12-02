@@ -11,6 +11,14 @@ router = APIRouter(prefix="/tickets/{ticket_id}/audit-ledger", tags=["audit-ledg
 _PRIVILEGED_ROLES = {"admin", "master_admin", "super_admin", "agent", "manager", "supervisor"}
 
 
+def _is_not_found_error(exc: Exception) -> bool:
+    code = str(getattr(exc, "code", "") or "").upper()
+    if code == "PGRST116":
+        return True
+    msg = str(exc).lower()
+    return "pgrst116" in msg or "0 rows" in msg or "single json object requested, multiple (or no) rows returned" in msg
+
+
 def _authorize_ticket_ledger_access(ticket_id: str, user: dict) -> dict:
     """
     Verify the authenticated user is authorized to inspect the requested ticket's ledger.
@@ -35,6 +43,8 @@ def _authorize_ticket_ledger_access(ticket_id: str, user: dict) -> dict:
             .execute()
         )
     except Exception as exc:
+        if _is_not_found_error(exc):
+            raise HTTPException(status_code=404, detail="Ticket not found") from exc
         raise HTTPException(status_code=503, detail="Failed to verify ticket authorization") from exc
 
     ticket_row = ticket_res.data if ticket_res else None
@@ -58,6 +68,8 @@ def _authorize_ticket_ledger_access(ticket_id: str, user: dict) -> dict:
             user_company_id = user_company_id or str(profile.get("company_id") or "").strip()
             user_role = user_role or str(profile.get("role") or "").strip().lower()
         except Exception as exc:
+            if _is_not_found_error(exc):
+                raise HTTPException(status_code=403, detail="User profile not found") from exc
             raise HTTPException(status_code=503, detail="Failed to resolve user tenant scope") from exc
 
     if user_role == "master_admin":

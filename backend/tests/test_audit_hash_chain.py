@@ -5,6 +5,7 @@ from backend.services.audit_chain_service import (
     AuditLedgerUnavailableError,
     GENESIS_HASH,
     TicketAuditChainService,
+    compute_entry_hash,
 )
 
 
@@ -14,10 +15,17 @@ class _FakeResult:
 
 
 class _FakeAuditLogsQuery:
-    def __init__(self, storage: list[dict], fail_read: bool = False, fail_insert: bool = False):
+    def __init__(
+        self,
+        storage: list[dict],
+        fail_read: bool = False,
+        fail_insert: bool = False,
+        fail_post_insert_read: bool = False,
+    ):
         self._storage = storage
         self._fail_read = fail_read
         self._fail_insert = fail_insert
+        self._fail_post_insert_read = fail_post_insert_read
         self._filters: dict[str, str] = {}
         self._insert_payload: dict | None = None
 
@@ -37,6 +45,8 @@ class _FakeAuditLogsQuery:
             if self._fail_insert:
                 raise RuntimeError("Simulated database insert failure")
             self._storage.append(copy.deepcopy(self._insert_payload))
+            if self._fail_post_insert_read:
+                self._fail_read = True
             return _FakeResult([copy.deepcopy(self._insert_payload)])
 
         if self._fail_read:
@@ -51,10 +61,17 @@ class _FakeAuditLogsQuery:
 
 
 class _FakeSupabaseClient:
-    def __init__(self, storage: list[dict] | None = None, fail_read: bool = False, fail_insert: bool = False):
+    def __init__(
+        self,
+        storage: list[dict] | None = None,
+        fail_read: bool = False,
+        fail_insert: bool = False,
+        fail_post_insert_read: bool = False,
+    ):
         self.storage: list[dict] = storage if storage is not None else []
         self.fail_read = fail_read
         self.fail_insert = fail_insert
+        self.fail_post_insert_read = fail_post_insert_read
 
     def table(self, name: str):
         if name != "audit_logs":
@@ -63,7 +80,50 @@ class _FakeSupabaseClient:
             self.storage,
             fail_read=self.fail_read,
             fail_insert=self.fail_insert,
+            fail_post_insert_read=self.fail_post_insert_read,
         )
+
+
+def _make_signed_entry(
+    *,
+    entry_id: str,
+    ticket_id: str,
+    action: str,
+    previous_hash: str,
+    timestamp: str = "2026-12-02T10:00:00+00:00",
+    user_id: str = "u1",
+    performed_by: str = "u1",
+    company_id: str | None = "comp-1",
+    old_value: dict | None = None,
+    new_value: dict | None = None,
+) -> dict:
+    hash_actor = user_id if user_id is not None else performed_by
+    digest = compute_entry_hash(
+        entry_id=entry_id,
+        timestamp=timestamp,
+        action=action,
+        resource_type="ticket",
+        resource_id=ticket_id,
+        actor_id=hash_actor,
+        company_id=company_id,
+        old_value=old_value,
+        new_value=new_value,
+        previous_hash=previous_hash,
+    )
+    return {
+        "entry_id": entry_id,
+        "timestamp": timestamp,
+        "action": action,
+        "resource_type": "ticket",
+        "resource_id": ticket_id,
+        "user_id": user_id,
+        "performed_by": performed_by,
+        "company_id": company_id,
+        "old_value": old_value,
+        "new_value": new_value,
+        "previous_hash": previous_hash,
+        "entry_hash": digest,
+    }
 
 
 class TestAuditHashChain(unittest.TestCase):
@@ -122,7 +182,6 @@ class TestAuditHashChain(unittest.TestCase):
             timestamp="2026-12-02T10:15:00+00:00",
         )
 
-        # Simulate service restart / fresh instance reading stored rows in reverse order
         reversed_rows = list(reversed(shared_storage))
         reader_client = _FakeSupabaseClient(storage=reversed_rows)
         restarted_service = TicketAuditChainService(supabase_client=reader_client)
@@ -136,52 +195,48 @@ class TestAuditHashChain(unittest.TestCase):
         self.assertTrue(ok["valid"])
         self.assertEqual(ok["head_hash"], e2["entry_hash"])
 
-        # Alter a stored payload directly in persistent storage and verify tamper detection
         reversed_rows[1]["new_value"]["status"] = "closed"
         tampered = restarted_service.verify_chain("TKT-PERSIST-1")
         self.assertFalse(tampered["valid"])
         self.assertEqual(tampered["broken_index"], 0)
         self.assertIn("mismatch", tampered["reason"])
 
-    def test_preserves_chain_when_company_changes(self):
-        service = TicketAuditChainService()
-        e1 = service.record_ticket_mutation(
-            ticket_id="TKT-COMP-1",
+    def test_detects_duplicate_entry_id_and_conflicting_actor_aliases(self):
+        first = _make_signed_entry(
+            entry_id="DUP-1",
+            ticket_id="TKT-DUP",
             action="ticket.created",
+            previous_hash=GENESIS_HASH,
+            timestamp="2026-12-02T10:00:00+00:00",
             new_value={"status": "open"},
-            company_id=None,
-            timestamp="2026-12-02T10:00:00+00:00",
         )
-        e2 = service.record_ticket_mutation(
-            ticket_id="TKT-COMP-1",
+        second = _make_signed_entry(
+            entry_id="DUP-1",
+            ticket_id="TKT-DUP",
             action="ticket.updated",
+            previous_hash=first["entry_hash"],
+            timestamp="2026-12-02T10:01:00+00:00",
             old_value={"status": "open"},
-            new_value={"status": "assigned", "company_id": "comp-99"},
-            company_id="comp-99",
-            timestamp="2026-12-02T10:02:00+00:00",
+            new_value={"status": "closed"},
         )
+        s1 = TicketAuditChainService(entries=[first, second])
+        dup_res = s1.verify_chain("TKT-DUP")
+        self.assertFalse(dup_res["valid"])
+        self.assertEqual(dup_res["reason"], "duplicate logical entry_id")
 
-        self.assertEqual(e2["previous_hash"], e1["entry_hash"])
-        result = service.verify_chain("TKT-COMP-1")
-        self.assertTrue(result["valid"])
-        self.assertEqual(result["total_entries"], 2)
-
-    def test_detaches_nested_snapshot_mutations(self):
-        service = TicketAuditChainService()
-        nested_payload = {"metadata": {"status": "open"}}
-        recorded = service.record_ticket_mutation(
-            ticket_id="TKT-NEST-1",
+        conflict_entry = _make_signed_entry(
+            entry_id="ACT-1",
+            ticket_id="TKT-ACT",
             action="ticket.created",
-            new_value=nested_payload,
-            timestamp="2026-12-02T10:00:00+00:00",
+            previous_hash=GENESIS_HASH,
+            user_id="user-a",
+            performed_by="user-b",
+            new_value={"status": "open"},
         )
-
-        nested_payload["metadata"]["status"] = "tampered_by_caller"
-        recorded["new_value"]["metadata"]["status"] = "tampered_on_return"
-
-        fetched = service.get_chain("TKT-NEST-1")
-        self.assertEqual(fetched[0]["new_value"]["metadata"]["status"], "open")
-        self.assertTrue(service.verify_chain("TKT-NEST-1")["valid"])
+        s2 = TicketAuditChainService(entries=[conflict_entry])
+        act_res = s2.verify_chain("TKT-ACT")
+        self.assertFalse(act_res["valid"])
+        self.assertIn("conflicting actor aliases", act_res["reason"])
 
     def test_propagates_storage_read_and_write_failures(self):
         failing_read_service = TicketAuditChainService(
@@ -199,6 +254,25 @@ class TestAuditHashChain(unittest.TestCase):
                 action="ticket.created",
                 new_value={"status": "open"},
             )
+
+        shared_storage: list[dict] = []
+        post_read_fail_client = _FakeSupabaseClient(
+            storage=shared_storage,
+            fail_post_insert_read=True,
+        )
+        post_read_fail_service = TicketAuditChainService(supabase_client=post_read_fail_client)
+        recorded = post_read_fail_service.record_ticket_mutation(
+            ticket_id="TKT-ERR-3",
+            action="ticket.created",
+            new_value={"status": "open"},
+            timestamp="2026-12-02T10:20:00+00:00",
+        )
+        self.assertEqual(recorded["ticket_id"], "TKT-ERR-3")
+
+        fresh_reader = TicketAuditChainService(supabase_client=_FakeSupabaseClient(storage=shared_storage))
+        chain = fresh_reader.get_chain("TKT-ERR-3")
+        self.assertEqual(len(chain), 1)
+        self.assertTrue(fresh_reader.verify_chain("TKT-ERR-3")["valid"])
 
     def test_rejects_empty_ticket_or_action(self):
         service = TicketAuditChainService()

@@ -1,13 +1,17 @@
 import logging
 import hashlib
 import traceback
-from pydantic import BaseModel
+from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from backend.auth_cookie import get_current_user
 from backend.dependencies import supabase, duplicate_service
 from backend.schemas import TicketSaveRequest
 from backend.sanitization import sanitize_ticket_data
-from backend.services.audit_chain_service import AuditLedgerUnavailableError, audit_chain_service
+from backend.services.audit_chain_service import (
+    AuditChainConflictError,
+    AuditLedgerUnavailableError,
+    audit_chain_service,
+)
 from backend.services.supabase_utils import (
     create_ticket as _supabase_create_ticket,
     update_ticket as _supabase_update_ticket,
@@ -36,12 +40,24 @@ def _rollback_ticket_insert(ticket_id, log) -> bool:
     an orphaned, inconsistent record with no messages/indexing.
     """
     try:
-        supabase.table("tickets").delete().eq("id", ticket_id).execute()
+        res = supabase.table("tickets").delete().eq("id", ticket_id).execute()
+        if hasattr(res, "data") and res.data is not None and len(res.data) == 0:
+            log.warning(f"Rollback delete matched 0 rows for ticket_id={ticket_id}.")
+            return False
         log.warning(f"Rolled back ticket insert for ticket_id={ticket_id} after downstream failure.")
         return True
     except Exception as rollback_error:
         log.error(f"CRITICAL: Failed to roll back orphaned ticket_id={ticket_id}: {rollback_error}")
         return False
+
+
+def _remove_jaccard_entry_safely(ticket_id: str, log) -> None:
+    try:
+        from backend.services.jaccard_duplicate_filter import jaccard_filter
+        if hasattr(jaccard_filter, "remove_ticket"):
+            jaccard_filter.remove_ticket(str(ticket_id))
+    except Exception as jf_rm_err:
+        log.warning(f"Failed to remove ticket {ticket_id} from Jaccard filter: {jf_rm_err}")
 
 
 def _extract_authenticated_actor_id(user: Any) -> str | None:
@@ -167,12 +183,9 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
         if not res.data:
             raise Exception("Failed to insert ticket into database.")
 
-        ticket_id = res.data[0]["id"]
+        created_row = res.data[0]
+        ticket_id = created_row["id"]
 
-        # Everything below this point has already written the `tickets` row.
-        # Issue #3212: if any of these subsequent steps fail, that row must
-        # be rolled back (deleted) rather than left as an orphaned record
-        # with no categorization index and no initial message.
         try:
             duplicate_indexed = True
             duplicate_index_warning = None
@@ -185,22 +198,19 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
                     from backend.services.jaccard_duplicate_filter import jaccard_filter
                     jaccard_filter.add_ticket(str(ticket_id), duplicate_text)
                 except Exception as jf_add_err:
-                    # Auxiliary/secondary duplicate signal - soft-fail on its own,
-                    # unlike the primary duplicate_service call above.
                     logger.warning(f"Failed to add ticket to Jaccard filter: {jf_add_err}")
             else:
                 duplicate_indexed = False
                 duplicate_index_warning = "Duplicate index update skipped: no description or subject text was provided."
                 print(f"[WARNING] {duplicate_index_warning}")
 
-            # Add initial system diagnostic message
             msg = "Our Neural Engine has successfully triaged your issue and routed it to the designated team."
-            if final_data["auto_resolve"]:
+            if final_data.get("auto_resolve"):
                 msg = "AI Auto-Resolution active: A verified solution has been identified. Please review the attached resolution steps."
 
             supabase.table("ticket_messages").insert({
                 "ticket_id": ticket_id,
-                "sender_id": "00000000-0000-0000-0000-000000000000",  # System ID
+                "sender_id": "00000000-0000-0000-0000-000000000000",
                 "sender_name": "AI Assistant",
                 "sender_role": "admin",
                 "message": msg
@@ -211,18 +221,20 @@ async def save_ticket(request_body: TicketSaveRequest, user: dict = Depends(get_
                 ticket_id=str(ticket_id),
                 action="ticket.created",
                 old_value=None,
-                new_value=final_data,
+                new_value=created_row,
                 actor_id=actor_id,
-                company_id=final_data.get("company_id"),
+                company_id=created_row.get("company_id") or final_data.get("company_id"),
             )
 
         except Exception as post_insert_error:
             logger.error(f"Post-insert step failed for ticket_id={ticket_id}: {post_insert_error}")
-            _rollback_ticket_insert(ticket_id, logger)
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to fully create ticket; the operation was rolled back. Please try again."
-            ) from post_insert_error
+            rolled_back = _rollback_ticket_insert(ticket_id, logger)
+            if rolled_back:
+                _remove_jaccard_entry_safely(str(ticket_id), logger)
+                detail_msg = "Failed to fully create ticket; the operation was rolled back. Please try again."
+            else:
+                detail_msg = f"Failed to fully create ticket; rollback unresolved for ticket_id={ticket_id}."
+            raise HTTPException(status_code=500, detail=detail_msg) from post_insert_error
 
         response = {"status": "success", "ticket_id": ticket_id, "duplicate_indexed": duplicate_indexed}
         if duplicate_index_warning:
@@ -251,9 +263,7 @@ async def get_ticket_by_id(ticket_id: str, user: dict = Depends(get_current_user
 
 @router.post("")
 async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
-    """
-    Persist a new ticket (Issue #3380).
-    """
+    """Persist a new ticket (Issue #3380)."""
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
@@ -274,23 +284,21 @@ async def create_ticket(ticket: dict, user: dict = Depends(get_current_user)):
                 actor_id=actor_id,
                 company_id=created.get("company_id") or sanitized.get("company_id"),
             )
-        except AuditLedgerUnavailableError as audit_err:
-            _rollback_ticket_insert(created_id, logger)
-            raise HTTPException(
-                status_code=503,
-                detail="Failed to persist audit record; ticket creation rolled back.",
-            ) from audit_err
+        except (AuditLedgerUnavailableError, AuditChainConflictError) as audit_err:
+            rolled_back = _rollback_ticket_insert(created_id, logger)
+            detail_msg = (
+                "Failed to persist audit record; ticket creation rolled back."
+                if rolled_back
+                else f"Failed to persist audit record; rollback unresolved for ticket_id={created_id}."
+            )
+            raise HTTPException(status_code=503, detail=detail_msg) from audit_err
 
     return created
 
 
 @router.patch("/{ticket_id}")
 async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_current_user)):
-    """
-    Partially update a ticket's fields (Issue #3380).
-    Captures the verified prior ticket state before writing so the audit snapshot
-    accurately records the exact state replaced.
-    """
+    """Partially update a ticket's fields (Issue #3380)."""
     if not supabase:
         raise HTTPException(status_code=500, detail="Database connection not initialized")
 
@@ -316,8 +324,6 @@ async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     sanitized_updates = sanitize_ticket_data(updates)
-
-    # Conditional optimistic-concurrency check when updated_at is present on the prior row
     update_query = supabase.table("tickets").update(sanitized_updates).eq("id", ticket_id)
     if existing_ticket.get("updated_at") is not None:
         update_query = update_query.eq("updated_at", existing_ticket["updated_at"])
@@ -336,26 +342,34 @@ async def update_ticket(ticket_id: str, updates: dict, user: dict = Depends(get_
         raise HTTPException(status_code=404, detail="Ticket not found")
 
     updated = update_res.data[0]
+    canonical_ticket_id = str(updated.get("id") or ticket_id)
     actor_id = _extract_authenticated_actor_id(user)
     try:
         audit_chain_service.record_ticket_mutation(
-            ticket_id=str(ticket_id),
+            ticket_id=canonical_ticket_id,
             action="ticket.updated",
             old_value=existing_ticket,
             new_value=updated,
             actor_id=actor_id,
             company_id=updated.get("company_id") or existing_ticket.get("company_id"),
         )
-    except AuditLedgerUnavailableError as audit_err:
-        # Compensate ticket row back to verified prior state so ticket and ledger stay consistent
+    except (AuditLedgerUnavailableError, AuditChainConflictError) as audit_err:
+        restored = False
         try:
             restore_payload = {k: v for k, v in existing_ticket.items() if k != "id"}
-            supabase.table("tickets").update(restore_payload).eq("id", ticket_id).execute()
+            restore_query = supabase.table("tickets").update(restore_payload).eq("id", canonical_ticket_id)
+            if updated.get("updated_at") is not None:
+                restore_query = restore_query.eq("updated_at", updated["updated_at"])
+            restore_res = restore_query.execute()
+            restored = bool(getattr(restore_res, "data", None))
         except Exception as restore_err:
-            logger.error(f"CRITICAL: Failed to restore ticket {ticket_id} after audit failure: {restore_err}")
-        raise HTTPException(
-            status_code=503,
-            detail="Failed to persist audit record; ticket update reverted.",
-        ) from audit_err
+            logger.error(f"CRITICAL: Failed to restore ticket {canonical_ticket_id} after audit failure: {restore_err}")
+
+        detail_msg = (
+            "Failed to persist audit record; ticket update reverted."
+            if restored
+            else f"Failed to persist audit record; ticket state unresolved for ticket_id={canonical_ticket_id}."
+        )
+        raise HTTPException(status_code=503, detail=detail_msg) from audit_err
 
     return updated
